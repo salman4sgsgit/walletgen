@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>BSC Wallet & BIP-39 Phrase Generator</title>
+
   <style>
     :root {
       color-scheme: light dark;
@@ -18,7 +19,8 @@
 
     h1 { margin-bottom: 0.4rem; }
 
-    .warning, .notice {
+    .warning,
+    .notice {
       padding: 0.85rem 1rem;
       border: 1px solid #d99b2b;
       border-radius: 8px;
@@ -38,7 +40,8 @@
       gap: 0.3rem;
     }
 
-    input, button {
+    input,
+    button {
       font: inherit;
       padding: 0.6rem;
     }
@@ -53,14 +56,15 @@
       margin: 1rem 0;
     }
 
-    .controls label { min-width: 180px; }
+    .controls label { min-width: 220px; }
 
     button { cursor: pointer; }
     button:disabled { cursor: not-allowed; }
 
     .muted { opacity: 0.8; }
     .error { color: #d33; }
-    .good { color: #187a36; }
+    .secret { color: #d33; font-weight: 700; }
+    code { overflow-wrap: anywhere; }
 
     .wallet-card {
       border: 1px solid #777;
@@ -70,8 +74,7 @@
     }
 
     .wallet-card p { overflow-wrap: anywhere; }
-    .secret { color: #d33; font-weight: 700; }
-    code { overflow-wrap: anywhere; }
+
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -80,22 +83,23 @@
   <h1>BSC Wallet & BIP-39 Phrase Generator</h1>
 
   <p class="warning">
-    <strong>Security warning:</strong> this demo displays secret recovery phrases
-    and private keys in the browser. Anyone who sees them can control the wallet.
-    The cryptographic libraries below load from a third-party CDN. Do not use
-    this demo for valuable funds.
+    <strong>Security warning:</strong> this page displays recovery phrases and
+    private keys. Anyone who sees them can control the wallets. This demo loads
+    cryptographic libraries from a third-party CDN. Do not use it for valuable
+    funds; use audited wallet software with verified dependencies.
   </p>
 
   <p>
-    Creates standard 12-word BIP-39 English phrases. BSC uses Ethereum-compatible
-    addresses, so the generated addresses can be used on BSC.
+    Creates standard 12-word BIP-39 English phrases and BSC-compatible
+    Ethereum-style addresses. Generated phrases and private keys are not saved
+    in the downloaded CSV.
   </p>
 
   <h2>Optional fixed words</h2>
   <p class="muted">
-    Enter a BIP-39 English word in any position you want to fix. Leave the other
-    fields blank for randomly generated words. Fixed words reduce the phrase’s
-    randomness; using many fixed words can make a wallet unsafe.
+    Enter a BIP-39 English word in any position you want to fix. Leave other
+    positions blank for random words. Fixing words reduces randomness and can
+    make wallets unsafe. The calculator gives an estimate for partial phrases.
   </p>
 
   <div id="wordInputs" class="word-grid"></div>
@@ -108,19 +112,55 @@
     Warning: this phrase has very little randomness and should not protect funds.
   </p>
 
+  <section class="notice">
+    <h2>Wallet pool calculator</h2>
+    <p>
+      Estimated possible distinct phrases for these fixed words:
+      <strong id="poolEstimate">—</strong>
+    </p>
+    <p class="muted" id="poolNote">
+      Enter fixed words to update the estimate.
+    </p>
+  </section>
+
+  <section class="controls" aria-label="CSV import and export">
+    <label>
+      Import existing address CSV
+      <input id="csvImport" type="file" accept=".csv,text/csv">
+    </label>
+    <button id="downloadCsv" type="button" disabled>
+      Download generated addresses CSV
+    </button>
+  </section>
+
+  <p id="importStatus" class="muted">
+    Import your previous CSV to skip its addresses. Imported addresses are
+    checked in this page session.
+  </p>
+
   <div class="controls">
     <label>
       Number of wallets to generate
-      <input id="walletCount" type="number" min="1" max="50" value="1">
+      <input id="walletCount" type="number" min="1" step="1" value="1">
     </label>
 
     <button id="generate" type="button" disabled>
       Loading word list…
     </button>
+
+    <button id="stop" type="button" disabled>
+      Stop
+    </button>
   </div>
 
+  <p class="muted">
+    The requested count is limited by the estimated phrase pool and JavaScript’s
+    safe integer limit. Very large requests may take impractically long or exceed
+    available browser memory.
+  </p>
+
   <p id="status" role="status">Loading cryptographic libraries…</p>
-  <p id="historyStatus" class="muted"></p>
+  <p id="historyStatus" class="muted">No addresses imported yet.</p>
 
   <section id="results" aria-live="polite"></section>
 
@@ -135,61 +175,37 @@
       "https://esm.sh/ethers@6.13.5";
 
     const $ = (id) => document.getElementById(id);
-    const STORAGE_KEY = "bsc-bip39-generated-addresses-v1";
+    const MAX_SAFE_COUNT = Number.MAX_SAFE_INTEGER;
+
+    // Contains imported addresses and addresses generated in this page session.
+    const knownAddresses = new Set();
+
+    // Only newly generated public addresses are included in the exported CSV.
+    const generatedRows = [];
 
     let ready = false;
     let generating = false;
-    let seenAddresses = new Set();
-
-    function loadAddressHistory() {
-      try {
-        const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
-        if (Array.isArray(saved)) {
-          seenAddresses = new Set(
-            saved
-              .filter((value) => typeof value === "string")
-              .map((value) => value.toLowerCase())
-          );
-        }
-        $("historyStatus").textContent =
-          `This browser has ${seenAddresses.size.toLocaleString()} saved public address(es) in its no-repeat history.`;
-      } catch {
-        $("historyStatus").textContent =
-          "Could not read saved address history; duplicate protection is limited to this page session.";
-      }
-    }
-
-    function saveAddressHistory() {
-      try {
-        // Only public addresses are saved. Phrases and private keys are never stored.
-        localStorage.setItem(
-          STORAGE_KEY,
-          JSON.stringify([...seenAddresses])
-        );
-        $("historyStatus").textContent =
-          `This browser has ${seenAddresses.size.toLocaleString()} saved public address(es) in its no-repeat history.`;
-      } catch {
-        $("historyStatus").textContent =
-          "Could not save address history. Duplicate protection lasts only until this page is closed.";
-      }
-    }
+    let stopRequested = false;
 
     function createWordInputs() {
       const container = $("wordInputs");
 
-      for (let i = 1; i <= 12; i++) {
+      for (let position = 1; position <= 12; position++) {
         const label = document.createElement("label");
-        label.textContent = `Word ${i} (optional)`;
+        label.textContent = `Word ${position} (optional)`;
 
         const input = document.createElement("input");
         input.type = "text";
-        input.id = `word${i}`;
-        input.placeholder = `Leave blank for random`;
+        input.id = `word${position}`;
+        input.placeholder = "Leave blank for random";
         input.autocomplete = "off";
         input.spellcheck = false;
-        input.setAttribute("aria-label", `Optional fixed word ${i}`);
+        input.setAttribute(
+          "aria-label",
+          `Optional fixed word ${position}`
+        );
 
-        input.addEventListener("input", updateEntropyEstimate);
+        input.addEventListener("input", updateCalculator);
 
         label.appendChild(input);
         container.appendChild(label);
@@ -204,42 +220,17 @@
         if (!value) continue;
 
         const index = wordlist.indexOf(value);
+
         if (index === -1) {
           throw new Error(
             `Word ${position} is not in the BIP-39 English word list.`
           );
         }
 
-        constraints.set(position - 1, {
-          word: value,
-          index
-        });
+        constraints.set(position - 1, { word: value, index });
       }
 
       return constraints;
-    }
-
-    function updateEntropyEstimate() {
-      if (!ready) return;
-
-      let fixedCount = 0;
-      let invalidWord = false;
-
-      for (let position = 1; position <= 12; position++) {
-        const value = $(`word${position}`).value.trim().toLowerCase();
-        if (!value) continue;
-
-        fixedCount++;
-        if (!wordlist.includes(value)) {
-          invalidWord = true;
-        }
-      }
-
-      const bits = Math.max(0, 128 - fixedCount * 11);
-      $("entropyEstimate").textContent =
-        `${bits} bits${invalidWord ? " (check invalid word)" : ""}`;
-
-      $("strengthWarning").hidden = bits >= 80;
     }
 
     function setEntropyBit(entropy, bitPosition, value) {
@@ -258,20 +249,26 @@
       const entropy = new Uint8Array(16);
       crypto.getRandomValues(entropy);
 
-      // Words 1–11 each map directly to 11 entropy bits.
+      // Words 1–11 each correspond to 11 bits of entropy.
       for (const [wordPosition, constraint] of constraints) {
         if (wordPosition < 11) {
           for (let bit = 0; bit < 11; bit++) {
             const value =
               (constraint.index >> (10 - bit)) & 1;
-            setEntropyBit(entropy, wordPosition * 11 + bit, value);
+
+            setEntropyBit(
+              entropy,
+              wordPosition * 11 + bit,
+              value
+            );
           }
         } else {
-          // Word 12 starts with the final 7 entropy bits.
-          // Its remaining 4 bits are the BIP-39 checksum.
+          // Word 12 has 7 entropy bits and 4 checksum bits.
+          // The checksum is computed from the entropy.
           for (let bit = 0; bit < 7; bit++) {
             const value =
               (constraint.index >> (10 - bit)) & 1;
+
             setEntropyBit(entropy, 121 + bit, value);
           }
         }
@@ -292,14 +289,90 @@
       return true;
     }
 
+    function estimatePool(constraints) {
+      const fixedCount = constraints.size;
+
+      if (fixedCount === 12) {
+        // With all 12 words fixed, there is exactly one phrase if valid,
+        // otherwise there are none.
+        const entropy = makeRandomEntropy(constraints);
+        const mnemonic = entropyToMnemonic(entropy, wordlist);
+
+        return matchesConstraints(mnemonic, constraints)
+          ? { count: 1, text: "1 (all 12 words fixed and valid)", exact: true }
+          : { count: 0, text: "0 (the 12 words fail the BIP-39 checksum)", exact: true };
+      }
+
+      // Each fixed BIP-39 word contributes about 11 bits of constraint.
+      // For fewer than 12 fixed words this is an estimate because of checksum
+      // validity and the exact positions of the fixed words.
+      const exponent = Math.max(0, 128 - 11 * fixedCount);
+      const count = 2 ** exponent;
+
+      return {
+        count,
+        text: `about ${count.toLocaleString()} (approximately 2^${exponent})`,
+        exact: false
+      };
+    }
+
+    function updateCalculator() {
+      if (!ready) return;
+
+      let constraints;
+
+      try {
+        constraints = getConstraints();
+      } catch (error) {
+        $("poolEstimate").textContent = "Cannot calculate";
+        $("poolNote").textContent = error.message;
+        $("generate").disabled = true;
+        $("entropyEstimate").textContent = "—";
+        $("strengthWarning").hidden = true;
+        $("walletCount").removeAttribute("max");
+        return;
+      }
+
+      const fixedCount = constraints.size;
+      const entropyBits = Math.max(0, 128 - fixedCount * 11);
+      $("entropyEstimate").textContent = `${entropyBits} bits`;
+      $("strengthWarning").hidden = entropyBits >= 80;
+
+      const pool = estimatePool(constraints);
+      $("poolEstimate").textContent = pool.text;
+
+      $("poolNote").textContent = pool.exact
+        ? "This count is exact for all 12 supplied words."
+        : "This is an estimate for partial phrases; BIP-39 checksum rules can affect the exact count.";
+
+      const inputMax = Math.min(pool.count, MAX_SAFE_COUNT);
+
+      if (inputMax >= 1) {
+        $("walletCount").max = String(Math.floor(inputMax));
+
+        const current = Number($("walletCount").value);
+        if (!Number.isSafeInteger(current) || current < 1) {
+          $("walletCount").value = "1";
+        } else if (current > inputMax) {
+          $("walletCount").value = String(Math.floor(inputMax));
+        }
+
+        $("generate").disabled = !ready || generating;
+      } else {
+        $("walletCount").max = "0";
+        $("generate").disabled = true;
+      }
+    }
+
     async function createUniqueWallet(constraints) {
       const maxAttempts = 20000;
 
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (stopRequested) return null;
+
         const entropy = makeRandomEntropy(constraints);
         const mnemonic = entropyToMnemonic(entropy, wordlist);
 
-        // A fixed final word must also agree with the checksum.
         if (!matchesConstraints(mnemonic, constraints)) {
           continue;
         }
@@ -307,28 +380,29 @@
         const wallet = Wallet.fromPhrase(mnemonic);
         const normalizedAddress = wallet.address.toLowerCase();
 
-        if (seenAddresses.has(normalizedAddress)) {
-          // With all 12 words fixed, there is only one possible phrase.
+        if (knownAddresses.has(normalizedAddress)) {
+          // If all words are fixed, this exact phrase cannot produce a
+          // different wallet on another attempt.
           if (constraints.size === 12) {
             throw new Error(
-              "Those 12 fixed words have already been generated in this browser."
+              "This fixed phrase has already been imported or generated."
             );
           }
           continue;
         }
 
-        seenAddresses.add(normalizedAddress);
-        saveAddressHistory();
+        knownAddresses.add(normalizedAddress);
 
         return {
           mnemonic,
           address: wallet.address,
-          privateKey: wallet.privateKey
+          privateKey: wallet.privateKey,
+          createdAt: new Date().toISOString()
         };
       }
 
       throw new Error(
-        "Could not find a new matching phrase. Try removing some fixed words."
+        "Could not find a new matching wallet after many attempts. Try removing some fixed words or importing fewer addresses."
       );
     }
 
@@ -340,7 +414,7 @@
       button.addEventListener("click", async () => {
         try {
           await navigator.clipboard.writeText(text);
-          $("status").textContent = `${label} copied. Keep it secret.`;
+          $("status").textContent = `${label} copied. Keep secrets private.`;
         } catch {
           $("status").textContent =
             "Clipboard access failed. Select and copy the text manually.";
@@ -391,14 +465,8 @@
     async function generateWallets() {
       if (!ready || generating) return;
 
-      const count = Number($("walletCount").value);
-      if (!Number.isInteger(count) || count < 1 || count > 50) {
-        $("status").textContent =
-          "Choose a whole number from 1 to 50.";
-        return;
-      }
-
       let constraints;
+
       try {
         constraints = getConstraints();
       } catch (error) {
@@ -406,35 +474,122 @@
         return;
       }
 
-      generating = true;
-      $("generate").disabled = true;
-      $("status").textContent = "Generating wallets…";
+      const requested = Number($("walletCount").value);
+      const pool = estimatePool(constraints);
 
-      let generated = 0;
+      if (!Number.isSafeInteger(requested) || requested < 1) {
+        $("status").textContent =
+          "Enter a whole number of at least 1.";
+        return;
+      }
+
+      if (requested > pool.count) {
+        $("status").textContent =
+          "Requested count is above the estimated phrase pool.";
+        return;
+      }
+
+      generating = true;
+      stopRequested = false;
+      $("generate").disabled = true;
+      $("stop").disabled = false;
+
+      let generatedThisRun = 0;
+      const firstNewNumber = generatedRows.length + 1;
 
       try {
-        for (let i = 0; i < count; i++) {
-          const wallet = await createUniqueWallet(constraints);
-          generated++;
-          addWalletCard(wallet, generated);
+        for (let i = 0; i < requested; i++) {
+          if (stopRequested) break;
 
-          // Yield so the browser can update the page between wallets.
+          const wallet = await createUniqueWallet(constraints);
+          if (!wallet) break;
+
+          generatedRows.push({
+            address: wallet.address,
+            createdAt: wallet.createdAt
+          });
+
+          generatedThisRun++;
+          addWalletCard(wallet, firstNewNumber + generatedThisRun - 1);
+          $("downloadCsv").disabled = false;
+          $("historyStatus").textContent =
+            `${knownAddresses.size.toLocaleString()} imported/generated address(es) are being checked for duplicates in this page session.`;
+
+          // Yield so the browser can update the page.
           await new Promise((resolve) => setTimeout(resolve, 0));
         }
 
-        $("status").textContent =
-          `Finished. Generated ${generated} new wallet(s).`;
+        $("status").textContent = stopRequested
+          ? `Stopped. Generated ${generatedThisRun} wallet(s) in this run.`
+          : `Finished. Generated ${generatedThisRun} wallet(s) in this run.`;
       } catch (error) {
         $("status").textContent =
-          `${error.message} Generated ${generated} wallet(s) before stopping.`;
+          `${error.message} Generated ${generatedThisRun} wallet(s) in this run.`;
       } finally {
         generating = false;
         $("generate").disabled = false;
+        $("stop").disabled = true;
+        updateCalculator();
       }
     }
 
+    async function importCsv(file) {
+      if (!file) return;
+
+      try {
+        const text = await file.text();
+        const matches = text.match(/0x[a-fA-F0-9]{40}/g) || [];
+        let added = 0;
+
+        for (const address of matches) {
+          const normalized = address.toLowerCase();
+          if (!knownAddresses.has(normalized)) {
+            knownAddresses.add(normalized);
+            added++;
+          }
+        }
+
+        $("importStatus").textContent =
+          `Imported ${added.toLocaleString()} new address(es) from ${file.name}. Matching is case-insensitive.`;
+
+        $("historyStatus").textContent =
+          `${knownAddresses.size.toLocaleString()} imported/generated address(es) are being checked for duplicates in this page session.`;
+      } catch (error) {
+        $("importStatus").textContent =
+          `Could not read the CSV: ${error.message}`;
+      } finally {
+        $("csvImport").value = "";
+      }
+    }
+
+    function downloadGeneratedCsv() {
+      if (generatedRows.length === 0) return;
+
+      // Match the supplied format: UTF-8 BOM, address,createdAt,
+      // then quoted address and timestamp fields.
+      const lines = [
+        "address,createdAt",
+        ...generatedRows.map((row) =>
+          `"${row.address}","${row.createdAt}"`
+        )
+      ];
+
+      const csv = "\uFEFF" + lines.join("\r\n") + "\r\n";
+      const blob = new Blob([csv], {
+        type: "text/csv;charset=utf-8"
+      });
+
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "bsc-wallet-public-addresses.csv";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    }
+
     createWordInputs();
-    loadAddressHistory();
 
     if (wordlist.length !== 2048) {
       $("status").textContent =
@@ -444,13 +599,27 @@
         "Secure browser randomness is unavailable. Use HTTPS or localhost.";
     } else {
       ready = true;
-      $("generate").disabled = false;
       $("generate").textContent = "Generate wallet(s)";
+      $("generate").disabled = false;
       $("status").textContent = "Ready.";
-      updateEntropyEstimate();
+      updateCalculator();
     }
 
     $("generate").addEventListener("click", generateWallets);
+
+    $("stop").addEventListener("click", () => {
+      stopRequested = true;
+      $("status").textContent = "Stopping after the current wallet…";
+    });
+
+    $("csvImport").addEventListener("change", (event) => {
+      importCsv(event.target.files?.[0]);
+    });
+
+    $("downloadCsv").addEventListener(
+      "click",
+      downloadGeneratedCsv
+    );
   </script>
 </body>
 </html>
