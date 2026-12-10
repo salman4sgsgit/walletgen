@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BSC Wallet & BIP-39 Phrase Generator</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font: 16px system-ui, sans-serif;
+    }
+
+    body {
+      max-width: 900px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+    }
+
+    h1 { margin-bottom: 0.4rem; }
+
+    .warning, .notice {
+      padding: 0.85rem 1rem;
+      border: 1px solid #d99b2b;
+      border-radius: 8px;
+      margin: 1rem 0;
+    }
+
+    .notice { border-color: #777; }
+
+    .word-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 0.75rem;
+    }
+
+    label {
+      display: grid;
+      gap: 0.3rem;
+    }
+
+    input, button {
+      font: inherit;
+      padding: 0.6rem;
+    }
+
+    input { box-sizing: border-box; width: 100%; }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: end;
+      gap: 0.75rem;
+      margin: 1rem 0;
+    }
+
+    .controls label { min-width: 180px; }
+
+    button { cursor: pointer; }
+    button:disabled { cursor: not-allowed; }
+
+    .muted { opacity: 0.8; }
+    .error { color: #d33; }
+    .good { color: #187a36; }
+
+    .wallet-card {
+      border: 1px solid #777;
+      border-radius: 8px;
+      padding: 1rem;
+      margin: 1rem 0;
+    }
+
+    .wallet-card p { overflow-wrap: anywhere; }
+    .secret { color: #d33; font-weight: 700; }
+    code { overflow-wrap: anywhere; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+
+<body>
+  <h1>BSC Wallet & BIP-39 Phrase Generator</h1>
+
+  <p class="warning">
+    <strong>Security warning:</strong> this demo displays secret recovery phrases
+    and private keys in the browser. Anyone who sees them can control the wallet.
+    The cryptographic libraries below load from a third-party CDN. Do not use
+    this demo for valuable funds.
+  </p>
+
+  <p>
+    Creates standard 12-word BIP-39 English phrases. BSC uses Ethereum-compatible
+    addresses, so the generated addresses can be used on BSC.
+  </p>
+
+  <h2>Optional fixed words</h2>
+  <p class="muted">
+    Enter a BIP-39 English word in any position you want to fix. Leave the other
+    fields blank for randomly generated words. Fixed words reduce the phrase’s
+    randomness; using many fixed words can make a wallet unsafe.
+  </p>
+
+  <div id="wordInputs" class="word-grid"></div>
+
+  <p>
+    Estimated remaining randomness:
+    <strong id="entropyEstimate">128 bits</strong>
+  </p>
+  <p id="strengthWarning" class="error" hidden>
+    Warning: this phrase has very little randomness and should not protect funds.
+  </p>
+
+  <div class="controls">
+    <label>
+      Number of wallets to generate
+      <input id="walletCount" type="number" min="1" max="50" value="1">
+    </label>
+
+    <button id="generate" type="button" disabled>
+      Loading word list…
+    </button>
+  </div>
+
+  <p id="status" role="status">Loading cryptographic libraries…</p>
+  <p id="historyStatus" class="muted"></p>
+
+  <section id="results" aria-live="polite"></section>
+
+  <script type="module">
+    import { entropyToMnemonic } from
+      "https://esm.sh/@scure/bip39@1.5.4";
+
+    import { wordlist } from
+      "https://esm.sh/@scure/bip39@1.5.4/wordlists/english";
+
+    import { Wallet } from
+      "https://esm.sh/ethers@6.13.5";
+
+    const $ = (id) => document.getElementById(id);
+    const STORAGE_KEY = "bsc-bip39-generated-addresses-v1";
+
+    let ready = false;
+    let generating = false;
+    let seenAddresses = new Set();
+
+    function loadAddressHistory() {
+      try {
+        const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+        if (Array.isArray(saved)) {
+          seenAddresses = new Set(
+            saved
+              .filter((value) => typeof value === "string")
+              .map((value) => value.toLowerCase())
+          );
+        }
+        $("historyStatus").textContent =
+          `This browser has ${seenAddresses.size.toLocaleString()} saved public address(es) in its no-repeat history.`;
+      } catch {
+        $("historyStatus").textContent =
+          "Could not read saved address history; duplicate protection is limited to this page session.";
+      }
+    }
+
+    function saveAddressHistory() {
+      try {
+        // Only public addresses are saved. Phrases and private keys are never stored.
+        localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify([...seenAddresses])
+        );
+        $("historyStatus").textContent =
+          `This browser has ${seenAddresses.size.toLocaleString()} saved public address(es) in its no-repeat history.`;
+      } catch {
+        $("historyStatus").textContent =
+          "Could not save address history. Duplicate protection lasts only until this page is closed.";
+      }
+    }
+
+    function createWordInputs() {
+      const container = $("wordInputs");
+
+      for (let i = 1; i <= 12; i++) {
+        const label = document.createElement("label");
+        label.textContent = `Word ${i} (optional)`;
+
+        const input = document.createElement("input");
+        input.type = "text";
+        input.id = `word${i}`;
+        input.placeholder = `Leave blank for random`;
+        input.autocomplete = "off";
+        input.spellcheck = false;
+        input.setAttribute("aria-label", `Optional fixed word ${i}`);
+
+        input.addEventListener("input", updateEntropyEstimate);
+
+        label.appendChild(input);
+        container.appendChild(label);
+      }
+    }
+
+    function getConstraints() {
+      const constraints = new Map();
+
+      for (let position = 1; position <= 12; position++) {
+        const value = $(`word${position}`).value.trim().toLowerCase();
+        if (!value) continue;
+
+        const index = wordlist.indexOf(value);
+        if (index === -1) {
+          throw new Error(
+            `Word ${position} is not in the BIP-39 English word list.`
+          );
+        }
+
+        constraints.set(position - 1, {
+          word: value,
+          index
+        });
+      }
+
+      return constraints;
+    }
+
+    function updateEntropyEstimate() {
+      if (!ready) return;
+
+      let fixedCount = 0;
+      let invalidWord = false;
+
+      for (let position = 1; position <= 12; position++) {
+        const value = $(`word${position}`).value.trim().toLowerCase();
+        if (!value) continue;
+
+        fixedCount++;
+        if (!wordlist.includes(value)) {
+          invalidWord = true;
+        }
+      }
+
+      const bits = Math.max(0, 128 - fixedCount * 11);
+      $("entropyEstimate").textContent =
+        `${bits} bits${invalidWord ? " (check invalid word)" : ""}`;
+
+      $("strengthWarning").hidden = bits >= 80;
+    }
+
+    function setEntropyBit(entropy, bitPosition, value) {
+      const bytePosition = Math.floor(bitPosition / 8);
+      const bitInByte = 7 - (bitPosition % 8);
+      const mask = 1 << bitInByte;
+
+      if (value) {
+        entropy[bytePosition] |= mask;
+      } else {
+        entropy[bytePosition] &= ~mask;
+      }
+    }
+
+    function makeRandomEntropy(constraints) {
+      const entropy = new Uint8Array(16);
+      crypto.getRandomValues(entropy);
+
+      // Words 1–11 each map directly to 11 entropy bits.
+      for (const [wordPosition, constraint] of constraints) {
+        if (wordPosition < 11) {
+          for (let bit = 0; bit < 11; bit++) {
+            const value =
+              (constraint.index >> (10 - bit)) & 1;
+            setEntropyBit(entropy, wordPosition * 11 + bit, value);
+          }
+        } else {
+          // Word 12 starts with the final 7 entropy bits.
+          // Its remaining 4 bits are the BIP-39 checksum.
+          for (let bit = 0; bit < 7; bit++) {
+            const value =
+              (constraint.index >> (10 - bit)) & 1;
+            setEntropyBit(entropy, 121 + bit, value);
+          }
+        }
+      }
+
+      return entropy;
+    }
+
+    function matchesConstraints(mnemonic, constraints) {
+      const words = mnemonic.split(" ");
+
+      for (const [position, constraint] of constraints) {
+        if (words[position] !== constraint.word) {
+          return false;
+        }
+      }
+
+      return true;
+    }
+
+    async function createUniqueWallet(constraints) {
+      const maxAttempts = 20000;
+
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const entropy = makeRandomEntropy(constraints);
+        const mnemonic = entropyToMnemonic(entropy, wordlist);
+
+        // A fixed final word must also agree with the checksum.
+        if (!matchesConstraints(mnemonic, constraints)) {
+          continue;
+        }
+
+        const wallet = Wallet.fromPhrase(mnemonic);
+        const normalizedAddress = wallet.address.toLowerCase();
+
+        if (seenAddresses.has(normalizedAddress)) {
+          // With all 12 words fixed, there is only one possible phrase.
+          if (constraints.size === 12) {
+            throw new Error(
+              "Those 12 fixed words have already been generated in this browser."
+            );
+          }
+          continue;
+        }
+
+        seenAddresses.add(normalizedAddress);
+        saveAddressHistory();
+
+        return {
+          mnemonic,
+          address: wallet.address,
+          privateKey: wallet.privateKey
+        };
+      }
+
+      throw new Error(
+        "Could not find a new matching phrase. Try removing some fixed words."
+      );
+    }
+
+    function addCopyButton(container, text, label) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = label;
+
+      button.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          $("status").textContent = `${label} copied. Keep it secret.`;
+        } catch {
+          $("status").textContent =
+            "Clipboard access failed. Select and copy the text manually.";
+        }
+      });
+
+      container.appendChild(button);
+    }
+
+    function addWalletCard(wallet, number) {
+      const card = document.createElement("article");
+      card.className = "wallet-card";
+
+      const title = document.createElement("h3");
+      title.textContent = `Wallet ${number}`;
+      card.appendChild(title);
+
+      const addressLabel = document.createElement("p");
+      addressLabel.textContent = "Address: ";
+      const addressCode = document.createElement("code");
+      addressCode.textContent = wallet.address;
+      addressLabel.appendChild(addressCode);
+      card.appendChild(addressLabel);
+
+      const phraseLabel = document.createElement("p");
+      phraseLabel.className = "secret";
+      phraseLabel.textContent = "Recovery phrase: ";
+      const phraseCode = document.createElement("code");
+      phraseCode.textContent = wallet.mnemonic;
+      phraseLabel.appendChild(phraseCode);
+      card.appendChild(phraseLabel);
+
+      const keyLabel = document.createElement("p");
+      keyLabel.className = "secret";
+      keyLabel.textContent = "Private key: ";
+      const keyCode = document.createElement("code");
+      keyCode.textContent = wallet.privateKey;
+      keyLabel.appendChild(keyCode);
+      card.appendChild(keyLabel);
+
+      addCopyButton(card, wallet.mnemonic, "Copy recovery phrase");
+      addCopyButton(card, wallet.privateKey, "Copy private key");
+      addCopyButton(card, wallet.address, "Copy address");
+
+      $("results").prepend(card);
+    }
+
+    async function generateWallets() {
+      if (!ready || generating) return;
+
+      const count = Number($("walletCount").value);
+      if (!Number.isInteger(count) || count < 1 || count > 50) {
+        $("status").textContent =
+          "Choose a whole number from 1 to 50.";
+        return;
+      }
+
+      let constraints;
+      try {
+        constraints = getConstraints();
+      } catch (error) {
+        $("status").textContent = error.message;
+        return;
+      }
+
+      generating = true;
+      $("generate").disabled = true;
+      $("status").textContent = "Generating wallets…";
+
+      let generated = 0;
+
+      try {
+        for (let i = 0; i < count; i++) {
+          const wallet = await createUniqueWallet(constraints);
+          generated++;
+          addWalletCard(wallet, generated);
+
+          // Yield so the browser can update the page between wallets.
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+
+        $("status").textContent =
+          `Finished. Generated ${generated} new wallet(s).`;
+      } catch (error) {
+        $("status").textContent =
+          `${error.message} Generated ${generated} wallet(s) before stopping.`;
+      } finally {
+        generating = false;
+        $("generate").disabled = false;
+      }
+    }
+
+    createWordInputs();
+    loadAddressHistory();
+
+    if (wordlist.length !== 2048) {
+      $("status").textContent =
+        "Could not verify the BIP-39 English word list.";
+    } else if (!window.crypto?.getRandomValues) {
+      $("status").textContent =
+        "Secure browser randomness is unavailable. Use HTTPS or localhost.";
+    } else {
+      ready = true;
+      $("generate").disabled = false;
+      $("generate").textContent = "Generate wallet(s)";
+      $("status").textContent = "Ready.";
+      updateEntropyEstimate();
+    }
+
+    $("generate").addEventListener("click", generateWallets);
+  </script>
+</body>
+</html>
