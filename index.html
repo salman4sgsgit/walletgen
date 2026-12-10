@@ -1,0 +1,601 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BSC Vanity Wallet Generator</title>
+
+  <style>
+    :root {
+      color-scheme: light dark;
+      font: 16px system-ui, sans-serif;
+    }
+
+    body {
+      max-width: 760px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+    }
+
+    h1 {
+      margin-bottom: 0.4rem;
+    }
+
+    .note {
+      padding: 0.8rem 1rem;
+      border: 1px solid #d99b2b;
+      border-radius: 8px;
+      background: rgba(217, 155, 43, 0.08);
+    }
+
+    .fields {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 1rem;
+    }
+
+    label {
+      display: grid;
+      gap: 0.35rem;
+    }
+
+    input,
+    button {
+      font: inherit;
+      padding: 0.65rem;
+    }
+
+    input {
+      width: 100%;
+      box-sizing: border-box;
+    }
+
+    .buttons {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.7rem;
+      margin: 1rem 0;
+    }
+
+    button {
+      cursor: pointer;
+    }
+
+    button:disabled {
+      cursor: not-allowed;
+    }
+
+    #result,
+    code {
+      overflow-wrap: anywhere;
+    }
+
+    .key {
+      color: #d33;
+      font-weight: 700;
+    }
+
+    .muted {
+      opacity: 0.8;
+    }
+
+    .calculator {
+      margin: 1.5rem 0;
+      padding: 1rem;
+      border: 1px solid #777;
+      border-radius: 8px;
+    }
+  </style>
+</head>
+
+<body>
+  <h1>BSC Vanity Wallet Generator</h1>
+
+  <p class="note">
+    <strong>Security warning:</strong> This demo generates private keys in your browser.
+    Never share or upload a private key. Use a trusted device and do not use generated
+    keys for valuable funds unless you fully understand the risks.
+  </p>
+
+  <div class="fields">
+    <label>
+      Address prefix
+      <input
+        id="prefix"
+        maxlength="20"
+        placeholder="Example: abc"
+        autocomplete="off"
+        spellcheck="false"
+      >
+    </label>
+
+    <label>
+      Address suffix
+      <input
+        id="suffix"
+        maxlength="20"
+        placeholder="Example: 123"
+        autocomplete="off"
+        spellcheck="false"
+      >
+    </label>
+
+    <label>
+      Parallel workers
+      <input
+        id="workers"
+        type="number"
+        min="1"
+        max="32"
+        value="2"
+      >
+    </label>
+  </div>
+
+  <p class="muted">
+    The prefix and suffix must contain 1–20 hexadecimal characters:
+    <code>0–9</code> and <code>a–f</code>. Matching is case-insensitive.
+  </p>
+
+  <div class="buttons">
+    <button id="start" type="button">Start search</button>
+    <button id="stop" type="button" disabled>Stop</button>
+  </div>
+
+  <p id="status" role="status">Idle.</p>
+
+  <p>Candidates checked: <strong id="count">0</strong></p>
+  <p>Current rate: <strong id="rate">0</strong> candidates/second</p>
+
+  <section class="calculator" aria-labelledby="calculator-title">
+    <h2 id="calculator-title">Vanity address calculator</h2>
+
+    <label>
+      Matching wallets to find
+      <input
+        id="targetMatches"
+        type="number"
+        min="1"
+        step="1"
+        value="1"
+      >
+    </label>
+
+    <p>
+      Expected candidates for one wallet:
+      <strong id="expectedOne">—</strong>
+    </p>
+
+    <p>
+      Expected candidates for target number:
+      <strong id="expectedTotal">—</strong>
+    </p>
+
+    <p>
+      Estimated time at measured speed:
+      <strong id="estimatedTime">Start search to measure speed</strong>
+    </p>
+
+    <p class="muted">
+      These are statistical averages. The actual result may arrive much sooner
+      or later. The calculator cannot guarantee completion.
+    </p>
+  </section>
+
+  <section id="result" hidden>
+    <h2>Match found</h2>
+    <p>Address: <code id="address"></code></p>
+    <p class="key">Private key: <code id="privateKey"></code></p>
+    <button id="copyKey" type="button">Copy private key</button>
+  </section>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const ETHERS_URL =
+        "https://cdn.jsdelivr.net/npm/ethers@6.13.5/dist/ethers.umd.min.js";
+
+      const $ = (id) => document.getElementById(id);
+
+      const startButton = $("start");
+      const stopButton = $("stop");
+      const status = $("status");
+      const countDisplay = $("count");
+      const rateDisplay = $("rate");
+      const result = $("result");
+
+      let workers = [];
+      let counts = [];
+      let running = false;
+      let workerBlobUrl = null;
+      let rateTimer = null;
+      let previousTotal = 0;
+      let lastRate = 0;
+
+      function formatNumber(value) {
+        return Math.floor(value).toLocaleString();
+      }
+
+      function formatMagnitude(value) {
+        if (!Number.isFinite(value)) {
+          return "Beyond numeric range";
+        }
+
+        if (value >= 1e12) {
+          return value.toExponential(4);
+        }
+
+        return new Intl.NumberFormat(undefined, {
+          maximumSignificantDigits: 6
+        }).format(value);
+      }
+
+      function formatDuration(seconds) {
+        if (!Number.isFinite(seconds)) {
+          return "Too large to estimate";
+        }
+
+        if (seconds < 1) {
+          return `about ${formatMagnitude(seconds)} seconds`;
+        }
+
+        const minute = 60;
+        const hour = 60 * minute;
+        const day = 24 * hour;
+        const year = 365.25 * day;
+
+        if (seconds >= year) {
+          return `about ${formatMagnitude(seconds / year)} years`;
+        }
+
+        if (seconds >= day) {
+          return `about ${formatMagnitude(seconds / day)} days`;
+        }
+
+        if (seconds >= hour) {
+          return `about ${formatMagnitude(seconds / hour)} hours`;
+        }
+
+        if (seconds >= minute) {
+          return `about ${formatMagnitude(seconds / minute)} minutes`;
+        }
+
+        return `about ${formatMagnitude(seconds)} seconds`;
+      }
+
+      function updateCalculator() {
+        const prefix = $("prefix").value.trim();
+        const suffix = $("suffix").value.trim();
+        const matches = Number($("targetMatches").value);
+
+        if (
+          !/^[0-9a-f]{1,20}$/i.test(prefix) ||
+          !/^[0-9a-f]{1,20}$/i.test(suffix)
+        ) {
+          $("expectedOne").textContent = "Enter valid prefix and suffix";
+          $("expectedTotal").textContent = "—";
+          $("estimatedTime").textContent = "—";
+          return;
+        }
+
+        if (!Number.isSafeInteger(matches) || matches < 1) {
+          $("expectedOne").textContent = "—";
+          $("expectedTotal").textContent =
+            "Enter a whole number of at least 1";
+          $("estimatedTime").textContent = "—";
+          return;
+        }
+
+        const requiredCharacters = prefix.length + suffix.length;
+        const candidatesPerMatch = 16 ** requiredCharacters;
+        const candidatesForTarget = candidatesPerMatch * matches;
+
+        $("expectedOne").textContent =
+          formatMagnitude(candidatesPerMatch);
+
+        $("expectedTotal").textContent =
+          formatMagnitude(candidatesForTarget);
+
+        if (lastRate > 0) {
+          $("estimatedTime").textContent =
+            formatDuration(candidatesForTarget / lastRate);
+        } else {
+          $("estimatedTime").textContent =
+            "Start search to measure speed";
+        }
+      }
+
+      function cleanupWorkers() {
+        for (const worker of workers) {
+          worker.terminate();
+        }
+
+        workers = [];
+
+        if (workerBlobUrl) {
+          URL.revokeObjectURL(workerBlobUrl);
+          workerBlobUrl = null;
+        }
+      }
+
+      function stopSearch(message = "Search stopped.") {
+        if (!running && workers.length === 0) {
+          if (message) {
+            status.textContent = message;
+          }
+          return;
+        }
+
+        running = false;
+        cleanupWorkers();
+
+        if (rateTimer) {
+          clearInterval(rateTimer);
+          rateTimer = null;
+        }
+
+        startButton.disabled = false;
+        stopButton.disabled = true;
+        $("prefix").disabled = false;
+        $("suffix").disabled = false;
+        $("workers").disabled = false;
+
+        if (message) {
+          status.textContent = message;
+        }
+      }
+
+      function failSearch(message) {
+        stopSearch(message);
+      }
+
+      function startSearch() {
+        const prefix = $("prefix").value.trim().toLowerCase();
+        const suffix = $("suffix").value.trim().toLowerCase();
+        const workerCount = Number($("workers").value);
+
+        if (!/^[0-9a-f]{1,20}$/.test(prefix)) {
+          status.textContent =
+            "Enter a prefix containing 1–20 hexadecimal characters.";
+          return;
+        }
+
+        if (!/^[0-9a-f]{1,20}$/.test(suffix)) {
+          status.textContent =
+            "Enter a suffix containing 1–20 hexadecimal characters.";
+          return;
+        }
+
+        if (
+          !Number.isInteger(workerCount) ||
+          workerCount < 1 ||
+          workerCount > 32
+        ) {
+          status.textContent = "Choose between 1 and 32 workers.";
+          return;
+        }
+
+        if (!window.isSecureContext || !window.crypto?.getRandomValues) {
+          status.textContent =
+            "Secure browser randomness is unavailable. Use HTTPS or localhost.";
+          return;
+        }
+
+        if (typeof Worker === "undefined") {
+          status.textContent =
+            "This browser does not support Web Workers.";
+          return;
+        }
+
+        result.hidden = true;
+        $("address").textContent = "";
+        $("privateKey").textContent = "";
+
+        counts = Array(workerCount).fill(0);
+        countDisplay.textContent = "0";
+        rateDisplay.textContent = "0";
+        previousTotal = 0;
+        lastRate = 0;
+        updateCalculator();
+
+        const workerCode = `
+          "use strict";
+
+          let stopped = false;
+          let total = 0;
+
+          self.onmessage = (event) => {
+            if (event.data && event.data.stop) {
+              stopped = true;
+            }
+          };
+
+          try {
+            importScripts(${JSON.stringify(ETHERS_URL)});
+          } catch (error) {
+            self.postMessage({
+              type: "error",
+              message: "Could not load ethers.js: " + error.message
+            });
+          }
+
+          function batch() {
+            if (stopped) {
+              return;
+            }
+
+            try {
+              for (let i = 0; i < 500 && !stopped; i++) {
+                const wallet = ethers.Wallet.createRandom();
+                total++;
+
+                const address =
+                  wallet.address.slice(2).toLowerCase();
+
+                if (
+                  address.startsWith(${JSON.stringify(prefix)}) &&
+                  address.endsWith(${JSON.stringify(suffix)})
+                ) {
+                  self.postMessage({
+                    type: "found",
+                    count: total,
+                    address: wallet.address,
+                    privateKey: wallet.privateKey
+                  });
+                  stopped = true;
+                  return;
+                }
+              }
+
+              self.postMessage({
+                type: "progress",
+                count: total
+              });
+
+              setTimeout(batch, 0);
+            } catch (error) {
+              self.postMessage({
+                type: "error",
+                message: error.message || String(error)
+              });
+            }
+          }
+
+          setTimeout(batch, 0);
+        `;
+
+        try {
+          workerBlobUrl = URL.createObjectURL(
+            new Blob([workerCode], {
+              type: "text/javascript"
+            })
+          );
+
+          running = true;
+
+          startButton.disabled = true;
+          stopButton.disabled = false;
+          $("prefix").disabled = true;
+          $("suffix").disabled = true;
+          $("workers").disabled = true;
+          status.textContent = "Searching…";
+
+          for (let i = 0; i < workerCount; i++) {
+            const worker = new Worker(workerBlobUrl);
+            workers.push(worker);
+
+            worker.onmessage = (event) => {
+              const data = event.data || {};
+
+              if (
+                data.type === "progress" ||
+                data.type === "found"
+              ) {
+                counts[i] = data.count || counts[i];
+
+                const total =
+                  counts.reduce(
+                    (sum, value) => sum + value,
+                    0
+                  );
+
+                countDisplay.textContent =
+                  formatNumber(total);
+
+                if (data.type === "found" && running) {
+                  $("address").textContent =
+                    data.address;
+
+                  $("privateKey").textContent =
+                    data.privateKey;
+
+                  result.hidden = false;
+
+                  stopSearch(
+                    "Match found. Secure the private key before closing this page."
+                  );
+                }
+              }
+
+              if (data.type === "error") {
+                failSearch(
+                  "Worker error: " + data.message
+                );
+              }
+            };
+
+            worker.onerror = (event) => {
+              event.preventDefault();
+              failSearch(
+                "A worker failed. Check that the ethers.js CDN is reachable."
+              );
+            };
+          }
+
+          // The workers have captured the blob URL.
+          URL.revokeObjectURL(workerBlobUrl);
+          workerBlobUrl = null;
+
+          rateTimer = setInterval(() => {
+            const total =
+              counts.reduce(
+                (sum, value) => sum + value,
+                0
+              );
+
+            lastRate = total - previousTotal;
+            previousTotal = total;
+
+            rateDisplay.textContent =
+              formatNumber(lastRate);
+
+            updateCalculator();
+          }, 1000);
+        } catch (error) {
+          failSearch(
+            "Could not start workers: " +
+            error.message
+          );
+        }
+      }
+
+      startButton.addEventListener("click", startSearch);
+
+      stopButton.addEventListener("click", () => {
+        stopSearch();
+      });
+
+      $("copyKey").addEventListener("click", async () => {
+        const key = $("privateKey").textContent;
+
+        try {
+          await navigator.clipboard.writeText(key);
+          status.textContent =
+            "Private key copied. Keep it secret.";
+        } catch {
+          status.textContent =
+            "Clipboard access failed. Select and copy the key manually.";
+        }
+      });
+
+      $("prefix").addEventListener(
+        "input",
+        updateCalculator
+      );
+
+      $("suffix").addEventListener(
+        "input",
+        updateCalculator
+      );
+
+      $("targetMatches").addEventListener(
+        "input",
+        updateCalculator
+      );
+
+      updateCalculator();
+    })();
+  </script>
+</body>
+</html>
